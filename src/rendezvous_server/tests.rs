@@ -18,6 +18,7 @@ fn server(db: crate::database::Database) -> RendezvousServer {
             mask: None,
             local_ip: String::new(),
             sk: None,
+            version_policy: Default::default(),
         }),
     }
 }
@@ -189,4 +190,68 @@ async fn renamed_id_can_register_over_udp_and_reports_write_failures() {
     assert_eq!(udp_register(&mut rs, "Custom-ID").await, SERVER_ERROR);
     assert_eq!(peer.read().await.socket_addr, addr);
     assert_eq!(peer.read().await.info.ip, "192.0.2.1");
+}
+
+fn with_min_version(mut rs: RendezvousServer, min: &str, policy: &str) -> RendezvousServer {
+    let mut inner = (*rs.inner).clone();
+    inner.version_policy = VersionPolicy::new(min, policy).unwrap();
+    rs.inner = Arc::new(inner);
+    rs
+}
+
+async fn punch_hole_failure(rs: &mut RendezvousServer, version: &str) -> String {
+    let ph = PunchHoleRequest {
+        id: "123456789".to_owned(),
+        version: version.to_owned(),
+        ..Default::default()
+    };
+    let addr: SocketAddr = "10.0.0.1:21116".parse().unwrap();
+    let (msg, to) = rs.handle_punch_hole_request(addr, ph, "", false).await.unwrap();
+    assert!(to.is_none());
+    msg.punch_hole_response().other_failure.clone()
+}
+
+#[tokio::test]
+async fn outdated_controllers_are_refused_with_the_update_message() {
+    let db = TestDatabase::new().await;
+    let mut rs = with_min_version(server(db.db.clone()), "1.5.3-1", "");
+    for old in ["1.5.1-3", "1.5.3", ""] {
+        assert_eq!(
+            punch_hole_failure(&mut rs, old).await,
+            version_policy::CONTROLLER_OUTDATED,
+            "{old}"
+        );
+    }
+    // A current controller goes on to the usual lookup (this id is not registered).
+    assert_eq!(punch_hole_failure(&mut rs, "1.5.3-1").await, "");
+}
+
+#[tokio::test]
+async fn without_a_minimum_old_controllers_still_connect() {
+    let db = TestDatabase::new().await;
+    let mut rs = server(db.db.clone());
+    assert_eq!(punch_hole_failure(&mut rs, "1.4.8").await, "");
+}
+
+#[test]
+fn outdated_customers_are_flagged_or_refused() {
+    let answer = || PunchHoleResponse {
+        socket_addr: vec![1, 2, 3].into(),
+        relay_server: "relay".to_owned(),
+        ..Default::default()
+    };
+    let mut p = answer();
+    mark_outdated_peer(&mut p, None, "1", "1.5.3-1");
+    assert_eq!(p, answer());
+
+    let mut p = answer();
+    mark_outdated_peer(&mut p, Some(OutdatedPeer::Warn), "1", "1.5.1-3");
+    assert!(p.bgdesk_peer_outdated);
+    assert_eq!(p.socket_addr, answer().socket_addr);
+    assert!(p.other_failure.is_empty());
+
+    let mut p = answer();
+    mark_outdated_peer(&mut p, Some(OutdatedPeer::Block), "1", "1.5.1-3");
+    assert!(p.socket_addr.is_empty());
+    assert_eq!(p.other_failure, version_policy::PEER_OUTDATED);
 }

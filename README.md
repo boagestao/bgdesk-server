@@ -120,6 +120,36 @@ cd ~/bgdesk && docker compose logs --tail=100 hbbs hbbr
 Se estiver usando o Compose legado, substitua `docker compose` por `docker-compose`.
 Para mais detalhes, consulte a [documentação](https://bgdesk.com/docs/en/self-host/bgdesk-server-oss/).
 
+## Versão mínima do BGDesk
+
+O hbbs pode exigir uma versão mínima do aplicativo. A verificação fica desligada
+até `--min-version` ser definida. A comparação segue as revisões do BGDesk:
+`1.5.1-3 < 1.5.3 < 1.5.3-1`.
+
+- **Quem conecta (técnico)**: abaixo da mínima, a conexão é recusada com
+  "Seu BGDesk está desatualizado. Atualize em https://bgdesk.com para continuar
+  acessando os clientes." Todas as versões do BGDesk exibem essa mensagem.
+- **Quem recebe (cliente)**: abaixo da mínima, a conexão continua e o aplicativo do
+  técnico avisa que o cliente precisa atualizar (aviso exibido a partir da 1.5.3-1).
+  Com `--outdated-peer-policy=block`, a conexão é recusada com "O BGDesk do cliente
+  está desatualizado. Peça para ele atualizar em https://bgdesk.com."
+
+No Compose, altere o comando do `hbbs` e recrie o serviço (`docker compose up -d`):
+
+```yaml
+    command: hbbs --min-version 1.5.3-1
+```
+
+Para bloquear também os clientes desatualizados:
+
+```yaml
+    command: hbbs --min-version 1.5.3-1 --outdated-peer-policy block
+```
+
+O log registra cada conexão recusada ou cliente desatualizado. Acesso direto por IP
+não passa pelo hbbs e não é verificado. A versão é informada pelo próprio aplicativo:
+isso é uma política de atualização, não um controle de segurança.
+
 ## Origem, copyright e licença
 
 O **BGDesk Server** é um projeto derivado (fork) do

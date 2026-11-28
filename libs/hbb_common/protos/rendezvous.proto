@@ -93,6 +93,8 @@ message PunchHoleResponse {
   }
   string other_failure = 7;
   int32 feedback = 8;
+  // BGDesk: the answering computer runs a BGDesk older than the server's minimum.
+  bool bgdesk_peer_outdated = 1000;
 }
 
 message ConfigUpdate {
@@ -122,6 +124,8 @@ message RelayResponse {
   string refuse_reason = 6;
   string version = 7;
   int32 feedback = 9;
+  // BGDesk: the answering computer runs a BGDesk older than the server's minimum.
+  bool bgdesk_peer_outdated = 1000;
 }
 
 message SoftwareUpdate { string url = 1; }

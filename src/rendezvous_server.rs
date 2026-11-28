@@ -1,5 +1,6 @@
 use crate::common::*;
 use crate::peer::*;
+use crate::version_policy::{self, OutdatedPeer, VersionPolicy};
 use hbb_common::{
     allow_err, bail,
     bytes::{Bytes, BytesMut},
@@ -61,6 +62,29 @@ type RelayServers = Vec<String>;
 const CHECK_RELAY_TIMEOUT: u64 = 3_000;
 static ALWAYS_USE_RELAY: AtomicBool = AtomicBool::new(false);
 
+/// Tells the controller its customer must update, or refuses the customer under `block`.
+fn mark_outdated_peer(
+    p: &mut PunchHoleResponse,
+    outdated: Option<OutdatedPeer>,
+    id: &str,
+    version: &str,
+) {
+    match outdated {
+        None => {}
+        Some(OutdatedPeer::Warn) => {
+            log::info!("outdated customer id={} version={:?}", id, version);
+            p.bgdesk_peer_outdated = true;
+        }
+        Some(OutdatedPeer::Block) => {
+            log::warn!("connection refused: outdated customer id={} version={:?}", id, version);
+            *p = PunchHoleResponse {
+                other_failure: version_policy::PEER_OUTDATED.into(),
+                ..Default::default()
+            };
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -80,6 +104,7 @@ struct Inner {
     mask: Option<Ipv4Network>,
     local_ip: String,
     sk: Option<sign::SecretKey>,
+    version_policy: VersionPolicy,
 }
 
 #[derive(Clone)]
@@ -144,6 +169,7 @@ impl RendezvousServer {
                 sk,
                 mask,
                 local_ip,
+                version_policy: VersionPolicy::from_args(),
             }),
         };
         log::info!("mask: {:?}", rs.inner.mask);
@@ -530,12 +556,41 @@ impl RendezvousServer {
                 Some(rendezvous_message::Union::RelayResponse(mut rr)) => {
                     let addr_b = AddrMangle::decode(&rr.socket_addr);
                     rr.socket_addr = Default::default();
-                    let id = rr.id();
+                    let id = rr.id().to_owned();
                     if !id.is_empty() {
-                        let pk = self.get_pk(&rr.version, id.to_owned()).await;
+                        let pk = self.get_pk(&rr.version, id.clone()).await;
                         rr.set_pk(pk);
                     }
                     let mut msg_out = RendezvousMessage::new();
+                    match self.inner.version_policy.outdated_peer(&rr.version) {
+                        Some(OutdatedPeer::Block) => {
+                            log::warn!(
+                                "relay refused: outdated customer id={} version={:?}",
+                                id,
+                                rr.version
+                            );
+                            // The controller may wait in its punch loop or for this relay reply.
+                            rr.refuse_reason = version_policy::PEER_OUTDATED.to_owned();
+                            msg_out.set_punch_hole_response(PunchHoleResponse {
+                                other_failure: version_policy::PEER_OUTDATED.into(),
+                                ..Default::default()
+                            });
+                            allow_err!(self.send_to_tcp_sync(msg_out, addr_b).await);
+                            let mut msg_out = RendezvousMessage::new();
+                            msg_out.set_relay_response(rr);
+                            allow_err!(self.send_to_tcp_sync(msg_out, addr_b).await);
+                            return true;
+                        }
+                        Some(OutdatedPeer::Warn) => {
+                            log::info!(
+                                "outdated customer id={} version={:?}",
+                                id,
+                                rr.version
+                            );
+                            rr.bgdesk_peer_outdated = true;
+                        }
+                        None => {}
+                    }
                     if !rr.relay_server.is_empty() {
                         if self.is_lan(addr_b) {
                             // https://github.com/bgdesk/bgdesk-server/issues/24
@@ -647,15 +702,17 @@ impl RendezvousServer {
             &addr
         );
         let mut msg_out = RendezvousMessage::new();
+        let outdated = self.inner.version_policy.outdated_peer(&phs.version);
         let mut p = PunchHoleResponse {
             socket_addr: AddrMangle::encode(addr).into(),
-            pk: self.get_pk(&phs.version, phs.id).await,
+            pk: self.get_pk(&phs.version, phs.id.clone()).await,
             relay_server: phs.relay_server.clone(),
             ..Default::default()
         };
         if let Ok(t) = phs.nat_type.enum_value() {
             p.set_nat_type(t);
         }
+        mark_outdated_peer(&mut p, outdated, &phs.id, &phs.version);
         msg_out.set_punch_hole_response(p);
         if let Some(socket) = socket {
             socket.send(&msg_out, addr_a).await?;
@@ -681,13 +738,15 @@ impl RendezvousServer {
             &addr
         );
         let mut msg_out = RendezvousMessage::new();
+        let outdated = self.inner.version_policy.outdated_peer(&la.version);
         let mut p = PunchHoleResponse {
             socket_addr: la.local_addr.clone(),
-            pk: self.get_pk(&la.version, la.id).await,
+            pk: self.get_pk(&la.version, la.id.clone()).await,
             relay_server: la.relay_server,
             ..Default::default()
         };
         p.set_is_local(true);
+        mark_outdated_peer(&mut p, outdated, &la.id, &la.version);
         msg_out.set_punch_hole_response(p);
         if let Some(socket) = socket {
             socket.send(&msg_out, addr_a).await?;
@@ -715,6 +774,20 @@ impl RendezvousServer {
             let mut msg_out = RendezvousMessage::new();
             msg_out.set_punch_hole_response(PunchHoleResponse {
                 other_failure: "Outbound connections not allowed for legacy key".into(),
+                ..Default::default()
+            });
+            return Ok((msg_out, None));
+        }
+        if self.inner.version_policy.controller_outdated(&ph.version) {
+            log::warn!(
+                "Connection refused: outdated BGDesk from {} to peer {} version={:?}",
+                addr,
+                ph.id,
+                ph.version
+            );
+            let mut msg_out = RendezvousMessage::new();
+            msg_out.set_punch_hole_response(PunchHoleResponse {
+                other_failure: version_policy::CONTROLLER_OUTDATED.into(),
                 ..Default::default()
             });
             return Ok((msg_out, None));
