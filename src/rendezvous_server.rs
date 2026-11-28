@@ -128,6 +128,11 @@ enum LoopFailure {
 impl RendezvousServer {
     #[tokio::main(flavor = "multi_thread")]
     pub async fn start(port: i32, serial: i32, key: &str, rmem: usize) -> ResultType<()> {
+        log::info!(
+            "hbbs version={} build={} custom ID changes supported (TCP/WebSocket)",
+            crate::version::VERSION,
+            crate::version::BUILD_DATE
+        );
         let (key, sk) = Self::get_server_sk(key);
         let nat_port = port - 1;
         let ws_port = port + 2;
@@ -624,11 +629,33 @@ impl RendezvousServer {
                     Self::send_to_sink(sink, msg_out).await;
                 }
                 Some(rendezvous_message::Union::RegisterPk(rk)) => {
+                    let transport = if ws { "WebSocket" } else { "TCP" };
+                    log::info!(
+                        "ID change requested: source={} transport={} old_id={:?} new_id={:?}",
+                        addr,
+                        transport,
+                        rk.old_id,
+                        rk.id
+                    );
                     let res = if !self.check_ip_blocker(&addr.ip().to_string(), &rk.id).await {
                         TOO_FREQUENT
                     } else {
                         self.pm.change_id(&rk.old_id, &rk.id, &rk.uuid).await
                     };
+                    let level = if res == register_pk_response::Result::OK {
+                        log::Level::Info
+                    } else {
+                        log::Level::Warn
+                    };
+                    log::log!(
+                        level,
+                        "ID change result: source={} transport={} old_id={:?} new_id={:?} result={:?}",
+                        addr,
+                        transport,
+                        rk.old_id,
+                        rk.id,
+                        res
+                    );
                     let mut msg_out = RendezvousMessage::new();
                     msg_out.set_register_pk_response(RegisterPkResponse {
                         result: res.into(),

@@ -43,6 +43,31 @@ request for the same device/ID succeeds without renaming it again. The server
 returns the protocol's existing errors for invalid format, occupied IDs, machine
 UUID mismatch, excessive requests, and storage failures.
 
+Starting with **1.1.20**, at the default `info` log level, `hbbs` logs every
+TCP/WebSocket ID change attempt
+before validation, followed by its result (`OK`, `INVALID_ID_FORMAT`, `ID_EXISTS`,
+`UUID_MISMATCH`, `TOO_FREQUENT`, or `SERVER_ERROR`). Entries include the source
+address, transport, old ID, and requested ID. Rejected requests are logged at
+`warn` level; machine UUIDs and keys are not included in these entries. The startup
+log also reports the server version, build date, and support for ID changes.
+
+For a standard installation, follow attempts with:
+
+```bash
+cd ~/bgdesk && docker compose logs -f --tail=100 hbbs
+```
+
+If the client reports that ID changes are unsupported, check the running binary
+with `docker compose exec hbbs hbbs --version` from that directory. Version
+**1.1.19** was used both before and after ID changes were implemented, so that
+version number alone does not establish support. The currently published
+`v1.1.19` release contains the implementation from commit `c656ce8`; **1.1.20**
+adds the attempt/result and startup logs described above. The client sends the
+request to every configured ID server, so all of them must support the feature.
+Updating the source or downloading a new image alone does not replace an already
+running process; use the update command below to recreate the services with the
+published binaries.
+
 You can find updated binaries on the [Releases](https://github.com/bgdesk/bgdesk-server/releases) page.
 
 If you want extra features, [BGDesk Server Pro](https://bgdesk.com/pricing.html) might suit you better.
@@ -122,7 +147,7 @@ Para mais detalhes, consulte a [documentação](https://bgdesk.com/docs/en/self-
 
 ## Versão mínima do BGDesk
 
-O hbbs pode exigir uma versão mínima do aplicativo. A verificação fica desligada
+A partir da 1.1.20, o hbbs pode exigir uma versão mínima do aplicativo. A verificação fica desligada
 até `--min-version` ser definida. A comparação segue as revisões do BGDesk:
 `1.5.1-3 < 1.5.3 < 1.5.3-1`.
 
