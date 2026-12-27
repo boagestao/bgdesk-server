@@ -271,6 +271,16 @@ impl PeerMap {
         self.map.read().await.get(id).cloned()
     }
 
+    /// Whether a device owns `id`, without loading it into memory.
+    pub(crate) async fn is_registered(&self, id: &str) -> ResultType<bool> {
+        if let Some(peer) = self.get_in_memory(id).await {
+            if !peer.read().await.uuid.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(self.db.get_peer(id).await?.is_some())
+    }
+
     #[inline]
     pub(crate) async fn is_in_memory(&self, id: &str) -> bool {
         self.map.read().await.contains_key(id)

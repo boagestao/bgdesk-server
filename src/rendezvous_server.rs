@@ -87,6 +87,9 @@ fn mark_outdated_peer(
 
 #[cfg(test)]
 mod tests;
+mod web_host;
+#[cfg(test)]
+mod web_host_tests;
 
 // Store punch hole requests
 use once_cell::sync::Lazy;
@@ -111,11 +114,20 @@ struct Inner {
 pub struct RendezvousServer {
     tcp_punch: Arc<Mutex<HashMap<SocketAddr, Sink>>>,
     pm: PeerMap,
+    web_hosts: web_host::WebHosts,
     tx: Sender,
     relay_servers: Arc<RelayServers>,
     relay_servers0: Arc<RelayServers>,
     rendezvous_servers: Arc<Vec<String>>,
     inner: Arc<Inner>,
+}
+
+/// Where the answer to a `PunchHoleRequest` goes.
+enum PunchTarget {
+    /// Back to who asked: it was refused.
+    Controller,
+    Udp(SocketAddr),
+    WebHost(String),
 }
 
 enum LoopFailure {
@@ -163,6 +175,7 @@ impl RendezvousServer {
         let mut rs = Self {
             tcp_punch: Arc::new(Mutex::new(HashMap::new())),
             pm,
+            web_hosts: Default::default(),
             tx: tx.clone(),
             relay_servers: Default::default(),
             relay_servers0: Default::default(),
@@ -386,6 +399,10 @@ impl RendezvousServer {
                     }
                     let registration_lock = self.pm.registration_lock.clone();
                     let _registration = registration_lock.lock().await;
+                    if self.is_web_host(&id).await {
+                        log::warn!("Peer {} from {} is in use by a web host", id, addr);
+                        return send_rk_res(socket, addr, UUID_MISMATCH).await;
+                    }
                     let peer = self.pm.get_or(&id).await;
                     let (changed, ip_changed) = {
                         let peer = peer.read().await;
@@ -549,10 +566,14 @@ impl RendezvousServer {
                         );
                         return true;
                     }
-                    if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
-                        let mut msg_out = RendezvousMessage::new();
-                        rf.socket_addr = AddrMangle::encode(addr).into();
-                        msg_out.set_request_relay(rf);
+                    let id = rf.id.clone();
+                    rf.socket_addr = AddrMangle::encode(addr).into();
+                    let mut msg_out = RendezvousMessage::new();
+                    msg_out.set_request_relay(rf);
+                    if self.send_to_web_host(&id, msg_out.clone()).await {
+                        return true;
+                    }
+                    if let Some(peer) = self.pm.get_in_memory(&id).await {
                         let peer_addr = peer.read().await.socket_addr;
                         self.tx.send(Data::Msg(msg_out.into(), peer_addr)).ok();
                     }
@@ -596,14 +617,7 @@ impl RendezvousServer {
                         }
                         None => {}
                     }
-                    if !rr.relay_server.is_empty() {
-                        if self.is_lan(addr_b) {
-                            // https://github.com/bgdesk/bgdesk-server/issues/24
-                            rr.relay_server = self.inner.local_ip.clone();
-                        } else if rr.relay_server == self.inner.local_ip {
-                            rr.relay_server = self.get_relay_server(addr.ip(), addr_b.ip());
-                        }
-                    }
+                    self.choose_relay_for(&mut rr, addr, addr_b);
                     msg_out.set_relay_response(rr);
                     allow_err!(self.send_to_tcp_sync(msg_out, addr_b).await);
                 }
@@ -667,6 +681,18 @@ impl RendezvousServer {
             }
         }
         false
+    }
+
+    /// The relay address `controller` can reach, for a relay response from `host`.
+    fn choose_relay_for(&self, rr: &mut RelayResponse, host: SocketAddr, controller: SocketAddr) {
+        if !rr.relay_server.is_empty() {
+            if self.is_lan(controller) {
+                // https://github.com/bgdesk/bgdesk-server/issues/24
+                rr.relay_server = self.inner.local_ip.clone();
+            } else if rr.relay_server == self.inner.local_ip {
+                rr.relay_server = self.get_relay_server(host.ip(), controller.ip());
+            }
+        }
     }
 
     #[inline]
@@ -783,6 +809,28 @@ impl RendezvousServer {
         Ok(())
     }
 
+    /// Records who asked for whom, for the `punch-requests` command.
+    async fn record_punch_request(from: SocketAddr, to: SocketAddr, to_id: &str) {
+        let from_ip = try_into_v4(from).ip().to_string();
+        let to_ip = try_into_v4(to).ip().to_string();
+        let mut lock = PUNCH_REQS.lock().await;
+        // only check recent tail subset for speed
+        let dup = lock
+            .iter()
+            .rev()
+            .take(30)
+            .find(|e| e.from_ip == from_ip && e.to_id == to_id)
+            .map_or(false, |e| e.tm.elapsed().as_secs() < PUNCH_REQ_DEDUPE_SEC);
+        if !dup {
+            lock.push(PunchReqEntry {
+                tm: Instant::now(),
+                from_ip,
+                to_ip,
+                to_id: to_id.to_owned(),
+            });
+        }
+    }
+
     #[inline]
     async fn handle_punch_hole_request(
         &mut self,
@@ -790,7 +838,7 @@ impl RendezvousServer {
         ph: PunchHoleRequest,
         key: &str,
         ws: bool,
-    ) -> ResultType<(RendezvousMessage, Option<SocketAddr>)> {
+    ) -> ResultType<(RendezvousMessage, PunchTarget)> {
         let mut ph = ph;
         if hbb_common::config::is_legacy_outbound_blocked(&ph.licence_key) {
             log::warn!(
@@ -803,7 +851,7 @@ impl RendezvousServer {
                 other_failure: "Outbound connections not allowed for legacy key".into(),
                 ..Default::default()
             });
-            return Ok((msg_out, None));
+            return Ok((msg_out, PunchTarget::Controller));
         }
         if self.inner.version_policy.controller_outdated(&ph.version) {
             log::warn!(
@@ -817,7 +865,7 @@ impl RendezvousServer {
                 other_failure: version_policy::CONTROLLER_OUTDATED.into(),
                 ..Default::default()
             });
-            return Ok((msg_out, None));
+            return Ok((msg_out, PunchTarget::Controller));
         }
         if hbb_common::config::is_punch_hole_licence_key_rejected(&ph.licence_key, key) {
             log::warn!("Authentication failed from {} for peer {} - invalid key", addr, ph.id);
@@ -826,9 +874,21 @@ impl RendezvousServer {
                 failure: punch_hole_response::Failure::LICENSE_MISMATCH.into(),
                 ..Default::default()
             });
-            return Ok((msg_out, None));
+            return Ok((msg_out, PunchTarget::Controller));
         }
         let id = ph.id;
+        if let Some(host) = self.web_host_addr(&id).await {
+            Self::record_punch_request(addr, host, &id).await;
+            // A page can only be reached through the relay.
+            let mut msg_out = RendezvousMessage::new();
+            msg_out.set_punch_hole(PunchHole {
+                socket_addr: AddrMangle::encode(addr).into(),
+                nat_type: NatType::SYMMETRIC.into(),
+                relay_server: self.get_relay_server(addr.ip(), host.ip()),
+                ..Default::default()
+            });
+            return Ok((msg_out, PunchTarget::WebHost(id)));
+        }
         // punch hole request from A, relay to B,
         // check if in same intranet first,
         // fetch local addrs if in same intranet.
@@ -845,24 +905,10 @@ impl RendezvousServer {
                     failure: punch_hole_response::Failure::OFFLINE.into(),
                     ..Default::default()
                 });
-                return Ok((msg_out, None));
+                return Ok((msg_out, PunchTarget::Controller));
             }
-            
-            // record punch hole request (from addr -> peer id/peer_addr)
-            {
-                let from_ip = try_into_v4(addr).ip().to_string();
-                let to_ip = try_into_v4(peer_addr).ip().to_string();
-                let to_id_clone = id.clone();
-                let mut lock = PUNCH_REQS.lock().await;
-                let mut dup = false;
-                for e in lock.iter().rev().take(30) { // only check recent tail subset for speed
-                    if e.from_ip == from_ip && e.to_id == to_id_clone {
-                        if e.tm.elapsed().as_secs() < PUNCH_REQ_DEDUPE_SEC { dup = true; }
-                        break;
-                    }
-                }
-                if !dup { lock.push(PunchReqEntry { tm: Instant::now(), from_ip, to_ip, to_id: to_id_clone }); }
-            }
+
+            Self::record_punch_request(addr, peer_addr, &id).await;
 
             let mut msg_out = RendezvousMessage::new();
             let peer_is_lan = self.is_lan(peer_addr);
@@ -910,14 +956,14 @@ impl RendezvousServer {
                     ..Default::default()
                 });
             }
-            Ok((msg_out, Some(peer_addr)))
+            Ok((msg_out, PunchTarget::Udp(peer_addr)))
         } else {
             let mut msg_out = RendezvousMessage::new();
             msg_out.set_punch_hole_response(PunchHoleResponse {
                 failure: punch_hole_response::Failure::ID_NOT_EXIST.into(),
                 ..Default::default()
             });
-            Ok((msg_out, None))
+            Ok((msg_out, PunchTarget::Controller))
         }
     }
 
@@ -929,14 +975,16 @@ impl RendezvousServer {
     ) -> ResultType<()> {
         let mut states = BytesMut::zeroed((peers.len() + 7) / 8);
         for (i, peer_id) in peers.iter().enumerate() {
-            if let Some(peer) = self.pm.get_in_memory(peer_id).await {
-                let elapsed = peer.read().await.last_reg_time.elapsed().as_millis() as i64;
+            let online = if self.is_web_host(peer_id).await {
+                true
+            } else if let Some(peer) = self.pm.get_in_memory(peer_id).await {
+                (peer.read().await.last_reg_time.elapsed().as_millis() as i64) < REG_TIMEOUT
+            } else {
+                false
+            };
+            if online {
                 // bytes index from left to right
-                let states_idx = i / 8;
-                let bit_idx = 7 - i % 8;
-                if elapsed < REG_TIMEOUT {
-                    states[states_idx] |= 0x01 << bit_idx;
-                }
+                states[i / 8] |= 0x01 << (7 - i % 8);
             }
         }
 
@@ -993,30 +1041,15 @@ impl RendezvousServer {
         key: &str,
         ws: bool,
     ) -> ResultType<()> {
-        let (msg, to_addr) = self.handle_punch_hole_request(addr, ph, key, ws).await?;
-        if let Some(addr) = to_addr {
-            self.tx.send(Data::Msg(msg.into(), addr))?;
-        } else {
-            self.send_to_tcp_sync(msg, addr).await?;
+        let (msg, target) = self.handle_punch_hole_request(addr, ph, key, ws).await?;
+        match target {
+            PunchTarget::Udp(addr) => self.tx.send(Data::Msg(msg.into(), addr))?,
+            PunchTarget::Controller => self.send_to_tcp_sync(msg, addr).await?,
+            // If the page left meanwhile, the controller asks again and gets the answer then.
+            PunchTarget::WebHost(id) => {
+                self.send_to_web_host(&id, msg).await;
+            }
         }
-        Ok(())
-    }
-
-    #[inline]
-    async fn handle_udp_punch_hole_request(
-        &mut self,
-        addr: SocketAddr,
-        ph: PunchHoleRequest,
-        key: &str,
-    ) -> ResultType<()> {
-        let (msg, to_addr) = self.handle_punch_hole_request(addr, ph, key, false).await?;
-        self.tx.send(Data::Msg(
-            msg.into(),
-            match to_addr {
-                Some(addr) => addr,
-                None => addr,
-            },
-        ))?;
         Ok(())
     }
 
@@ -1311,6 +1344,26 @@ impl RendezvousServer {
             sink = Some(Sink::Ws(a));
             while let Ok(Some(Ok(msg))) = timeout(30_000, b.next()).await {
                 if let tungstenite::Message::Binary(bytes) = msg {
+                    if let Some(rk) = Self::web_host_request(&bytes) {
+                        match self.register_web_host(rk, addr).await {
+                            Ok(host) => {
+                                if let Some(Sink::Ws(sink)) = sink.take() {
+                                    self.serve_web_host(host, sink, &mut b, addr).await;
+                                }
+                                return Ok(());
+                            }
+                            // The page may try another ID on the same connection.
+                            Err(res) => {
+                                let mut msg_out = RendezvousMessage::new();
+                                msg_out.set_register_pk_response(RegisterPkResponse {
+                                    result: res.into(),
+                                    ..Default::default()
+                                });
+                                Self::send_to_sink(&mut sink, msg_out).await;
+                                continue;
+                            }
+                        }
+                    }
                     if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
                         break;
                     }
@@ -1337,9 +1390,15 @@ impl RendezvousServer {
         if version.is_empty() || self.inner.sk.is_none() {
             Bytes::new()
         } else {
-            match self.pm.get(&id).await {
-                Some(peer) => {
-                    let pk = peer.read().await.pk.clone();
+            let pk = match self.web_host_pk(&id).await {
+                Some(pk) => Some(pk),
+                None => match self.pm.get(&id).await {
+                    Some(peer) => Some(peer.read().await.pk.clone()),
+                    None => None,
+                },
+            };
+            match pk {
+                Some(pk) => {
                     sign::sign(
                         &hbb_common::message_proto::IdPk {
                             id,
