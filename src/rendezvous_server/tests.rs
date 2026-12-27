@@ -7,6 +7,7 @@ fn server(db: crate::database::Database) -> RendezvousServer {
     RendezvousServer {
         tcp_punch: Default::default(),
         pm: PeerMap::for_test(db),
+        web_hosts: Default::default(),
         tx,
         relay_servers: Default::default(),
         relay_servers0: Default::default(),
@@ -207,7 +208,7 @@ async fn punch_hole_failure(rs: &mut RendezvousServer, version: &str) -> String 
     };
     let addr: SocketAddr = "10.0.0.1:21116".parse().unwrap();
     let (msg, to) = rs.handle_punch_hole_request(addr, ph, "", false).await.unwrap();
-    assert!(to.is_none());
+    assert!(matches!(to, PunchTarget::Controller));
     msg.punch_hole_response().other_failure.clone()
 }
 
