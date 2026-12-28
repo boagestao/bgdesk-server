@@ -68,6 +68,11 @@ Updating the source or downloading a new image alone does not replace an already
 running process; use the update command below to recreate the services with the
 published binaries.
 
+Starting with **1.1.21**, `hbbs` accepts browser pages as view-only hosts, as used by
+<https://bgdesk.com/tela>. A page registers over the WebSocket port (`21118`) with a
+nine-digit ID starting with 9, kept in memory only while the connection lives, and is
+always reached through `hbbr`.
+
 You can find updated binaries on the [Releases](https://github.com/bgdesk/bgdesk-server/releases) page.
 
 If you want extra features, [BGDesk Server Pro](https://bgdesk.com/pricing.html) might suit you better.
